@@ -151,7 +151,6 @@ def main():
 
     # Resample streamlines
     slines_arr = resample_slines_to_array(slines, args.resample, meanpts_resampling=True, out_dtype=np.float32)
-    slines_arr *= weights
 
     if args.transform:
         trfo = np.loadtxt(args.transform)
@@ -159,6 +158,9 @@ def main():
     elif args.inv_transform:
         trfo = np.linalg.inv(np.loadtxt(args.inv_transform))
         slines_arr = apply_transform(slines_arr, trfo[:3, :3], trfo[0:3, 3])
+
+    # Weights after the transform: R(w x) + t != w (R x + t)
+    slines_arr = (slines_arr * weights).astype(np.float32)
 
     # Compute mean-points
     slines_l21_mpts = aggregate_meanpts(slines_arr, args.nb_mpts)

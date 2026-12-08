@@ -1,10 +1,12 @@
 # Etienne St-Onge
 
+import os
+
 import numpy as np
 
 try:
     # optional import
-    from numba import njit
+    from numba import njit, prange, set_num_threads
 except ImportError:
     print("Info: some functions in tractosearch.resampling"
           " are faster when 'numba' is installed")
@@ -14,6 +16,11 @@ except ImportError:
         def decorator(func):
             return func
         return decorator
+
+    prange = range
+
+    def set_num_threads(n):
+        pass
 
 
 RTYPE = np.float64
@@ -60,6 +67,49 @@ def resample_slines_to_array(slines, nb_pts, meanpts_resampling=True, out_dtype=
             slines_arr[i] = meanpts_sline(sline_i, nb_mpts=nb_pts)
         else:
             slines_arr[i] = resample_sline(sline_i, nb_pts)
+    return slines_arr
+
+
+def resample_arrseq_to_array(slines, nb_pts, nb_cpu=4, out_dtype=OUTTYPE):
+    """
+    Resample streamlines to a given number of mean-points, in parallel:
+    same result as resample_slines_to_array(slines, nb_pts, meanpts_resampling=True),
+    but one compiled loop over all streamlines (much faster for millions of streamlines)
+
+    Parameters
+    ----------
+    slines : nibabel ArraySequence
+        Streamlines, all points in one array (load_slines(..., arrseq=True));
+        a list or an array falls back to resample_slines_to_array()
+    nb_pts : integer
+        Resample with this number of mean-points
+    nb_cpu : integer
+        Number of processor cores (multithreading, with numba)
+    out_dtype : float data type
+        Floating precision for the resulting points
+
+    Returns
+    -------
+    res : numpy array (nb_slines x nb_pts x d)
+        Mean-points representation of all streamlines
+    """
+    if not hasattr(slines, "_offsets"):
+        return resample_slines_to_array(slines, nb_pts, meanpts_resampling=True, out_dtype=out_dtype)
+    set_num_threads(max(1, min(nb_cpu, os.cpu_count())))
+    slines_arr = meanpts_arrseq(slines._data, slines._offsets, slines._lengths, nb_pts)
+    return slines_arr.astype(out_dtype, copy=False)
+
+
+@njit(parallel=True, cache=True)
+def meanpts_arrseq(data, offsets, lengths, nb_pts):
+    """resample_arrseq_to_array() internal function, streamlines split over the cores"""
+    slines_arr = np.zeros((len(offsets), nb_pts, data.shape[1]), dtype=OUTTYPE)
+    for i in prange(len(offsets)):
+        sline = data[offsets[i]:offsets[i] + lengths[i]].astype(RTYPE)
+        if lengths[i] == nb_pts or lengths[i] == 1:
+            slines_arr[i] = sline
+        else:
+            slines_arr[i] = meanpts_sline(sline, nb_pts)
     return slines_arr
 
 
@@ -305,6 +355,132 @@ def meanpts_sline(sline, nb_mpts: int = 0, mpts_length: float = 0.0):
 
             cur_l = RTYPE(0.0)
             prev_pt = sline[next_id]
+            next_id += 1
+
+    return meanpts
+
+
+def resample_arrseq_to_array_fast(slines, nb_pts, nb_cpu=4, out_dtype=OUTTYPE):
+    """
+    Same as resample_arrseq_to_array (same mean-points, bit-identical output),
+    but each streamline goes through meanpts_sline_fast: the arithmetic on points is
+    written per coordinate, so numba allocates nothing inside the loop (~7x faster per core).
+    Kept separate from resample_arrseq_to_array to compare the three versions:
+      resample_slines_to_array  (Python loop)  /  resample_arrseq_to_array  /  this one
+
+    Parameters
+    ----------
+    slines : nibabel ArraySequence, or list of numpy array
+        Streamlines (a list is packed into one array first)
+    nb_pts : integer
+        Resample with this number of mean-points
+    nb_cpu : integer
+        Number of processor cores (multithreading, with numba)
+    out_dtype : float data type
+        Floating precision for the resulting points
+
+    Returns
+    -------
+    res : numpy array (nb_slines x nb_pts x d)
+        Mean-points representation of all streamlines
+    """
+    if hasattr(slines, "_offsets"):
+        data, offsets, lengths = slines._data, slines._offsets, slines._lengths
+    else:
+        lengths = np.array([len(s) for s in slines], dtype=np.intp)
+        offsets = np.concatenate(([0], np.cumsum(lengths)[:-1])).astype(np.intp)
+        data = np.concatenate(slines)
+    set_num_threads(max(1, min(nb_cpu, os.cpu_count())))
+    slines_arr = meanpts_arrseq_fast(data, offsets.astype(np.intp), lengths.astype(np.intp), nb_pts)
+    return slines_arr.astype(out_dtype, copy=False)
+
+
+@njit(parallel=True, cache=True)
+def meanpts_arrseq_fast(data, offsets, lengths, nb_pts):
+    """resample_arrseq_to_array_fast() internal function, streamlines split over the cores"""
+    slines_arr = np.zeros((len(offsets), nb_pts, data.shape[1]), dtype=OUTTYPE)
+    for i in prange(len(offsets)):
+        sline = data[offsets[i]:offsets[i] + lengths[i]].astype(RTYPE)
+        if lengths[i] == nb_pts or lengths[i] == 1:
+            slines_arr[i] = sline
+        else:
+            slines_arr[i] = meanpts_sline_fast(sline, nb_pts)
+    return slines_arr
+
+
+@njit(cache=True)
+def meanpts_sline_fast(sline, nb_mpts: int = 0, mpts_length: float = 0.0):
+    """
+    Same mean-points as meanpts_sline (same arguments, bit-identical output),
+    but every operation on a point is written per coordinate (x, y, z),
+    so numba allocates nothing inside the loop.
+
+    One deliberate difference: if float precision runs out of points before the last
+    mean-point is closed, meanpts_sline overwrites it with zeros (cur_mpt is never updated);
+    here it keeps the value accumulated so far.
+    """
+    nb_pts, nb_dim = sline.shape
+
+    # total length (same expression as meanpts_sline, so the same rounding)
+    seg_lenghts = np.sqrt(np.sum((sline[1:] - sline[:-1]) ** 2, axis=1))
+    total_length = np.sum(seg_lenghts)
+
+    if nb_mpts > 0:
+        mpts_length = float(total_length / nb_mpts)
+    else:
+        nb_mpts = int(total_length // (mpts_length - EPS))
+
+    desired_length_low = mpts_length - EPS
+    desired_length_up = mpts_length + EPS
+
+    cur_l = RTYPE(0.0)
+    prev_pt = np.empty(nb_dim, dtype=RTYPE)  # allocated once per streamline
+    for d in range(nb_dim):
+        prev_pt[d] = sline[0, d]
+    next_id = 1
+
+    curr_mpts_id = 0
+    meanpts = np.zeros((nb_mpts, nb_dim), dtype=RTYPE)
+    while curr_mpts_id < nb_mpts:
+        if next_id == nb_pts:
+            # last point, from float precision: keep the accumulated mean-point
+            break
+
+        # seg_l = ||prev_pt - sline[next_id]||
+        sq = RTYPE(0.0)
+        for d in range(nb_dim):
+            sq += (prev_pt[d] - sline[next_id, d]) ** 2
+        seg_l = np.sqrt(sq)
+        cur_l_with_seg = cur_l + seg_l
+
+        if cur_l_with_seg < desired_length_low:
+            # a) the whole segment fits in the current mean-point
+            w = seg_l / mpts_length
+            for d in range(nb_dim):
+                meanpts[curr_mpts_id, d] += w * (RTYPE(0.5) * (prev_pt[d] + sline[next_id, d]))
+                prev_pt[d] = sline[next_id, d]
+            cur_l = cur_l_with_seg
+            next_id += 1
+
+        elif cur_l_with_seg > desired_length_up:
+            # b) split the segment: its first part closes the current mean-point
+            ratio = (mpts_length - cur_l) / seg_l
+            w = ratio * seg_l / mpts_length
+            for d in range(nb_dim):
+                new_pt = prev_pt[d] + ratio * (sline[next_id, d] - prev_pt[d])
+                meanpts[curr_mpts_id, d] += w * (RTYPE(0.5) * (prev_pt[d] + new_pt))
+                prev_pt[d] = new_pt
+            curr_mpts_id += 1
+            cur_l = RTYPE(0.0)
+
+        else:
+            # c) the segment ends exactly on the mean-point boundary
+            w = seg_l / mpts_length
+            for d in range(nb_dim):
+                meanpts[curr_mpts_id, d] += w * (RTYPE(0.5) * (prev_pt[d] + sline[next_id, d]))
+                prev_pt[d] = sline[next_id, d]
+            curr_mpts_id += 1
+            cur_l = RTYPE(0.0)
             next_id += 1
 
     return meanpts

@@ -12,7 +12,7 @@ from tractosearch.resampling import resample_slines_to_array
 SUPPORTED_FORMAT = ['trk', 'tck', 'vtk', 'vtp', 'fib', 'dpy', 'npy']
 
 
-def load_slines(sline_file, ref_file=None, subsample=None):
+def load_slines(sline_file, ref_file=None, subsample=None, arrseq=False):
     """
     Load streamlines from a file to RASMM space
 
@@ -24,10 +24,12 @@ def load_slines(sline_file, ref_file=None, subsample=None):
         Nifti file (anatomical image)
     subsample : int
         Subsample the number of streamlines
+    arrseq : bool
+        Return the nibabel ArraySequence (all points in one array) instead of a list
 
     Returns
     -------
-    res : List of numpy array
+    res : List of numpy array (ArraySequence if arrseq)
         List of streamlines
     """
     file_ext = sline_file.split(".")[-1].lower()
@@ -45,7 +47,7 @@ def load_slines(sline_file, ref_file=None, subsample=None):
             if not ref_file:
                 raise IOError(f"'.{file_ext}' requires nifti file header")
             sft = load_tractogram(sline_file, ref_file, to_space=Space.RASMM)
-        slines = list(sft.streamlines)
+        slines = sft.streamlines if arrseq else list(sft.streamlines)
 
     if subsample:
         slines = slines[::subsample]

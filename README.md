@@ -28,6 +28,13 @@ tractosearch_nearest_in_radius.py  sub00_tracto.trk  atlas/*.trk  4.0  result/
 ```
 similar python scripts `tractosearch_all_in_radius.py` / `tractosearch_nearest.py`
 
+Atlas-based bundle segmentation (BundleSearch: exact weighted search, local ICP, no random seed):
+```
+tractosearch_bundlesearch_atlas.py  atlas/pop_average/*.trk  atlas_bundlesearch/
+tractosearch_bundlesearch.py  sub00_tracto.trk  atlas_bundlesearch/  result/ \
+    --config config_fss.json --weights std --inv_transform sub00_to_atlas_ras.txt
+```
+
 ### Python Usage
 ```python
 import numpy as np
