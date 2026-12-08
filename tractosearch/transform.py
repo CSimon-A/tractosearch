@@ -107,6 +107,9 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
             mask_r = count_r >= simplify_threshold
             slines_m = slines_m[mask_m]
             slines_r = slines_r[mask_r]
+    else:
+        slines_m = slines_m_full
+        slines_r = slines_r_full
 
     if not no_simplify_last:
         del slines_m_full, slines_r_full
