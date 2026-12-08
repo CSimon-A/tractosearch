@@ -289,7 +289,7 @@ def apply_transform(pts, trfo_mtx=np.eye(3), translation=np.zeros(3)):
     return np.dot(pts, trfo_mtx.T) + translation
 
 
-def estimate_rigid(pts_mov, pts_ref, estimate_scale=True):
+def estimate_rigid(pts_mov, pts_ref, estimate_scale=True, weights=None):
     """
     Estimate a similarity transformation with a least squares approach,
     Rigid (rotation and translation), if estimate_scale is False
@@ -303,6 +303,8 @@ def estimate_rigid(pts_mov, pts_ref, estimate_scale=True):
         Reference vertices (points), matched to moving vertices
     estimate_scale : bool
         Estimate the scaling in the transform, using a second least squares
+    weights : numpy array (nb_pts), optional
+        Weight of each pair of points in the least squares (None: all pairs count the same)
 
     Returns
     -------
@@ -320,14 +322,18 @@ def estimate_rigid(pts_mov, pts_ref, estimate_scale=True):
     .. [Sahillioglu2021] Sahillioglu Y. and Kavan L., Scale-Adaptive ICP,
             Graphical Models, 116, p.101113., 2021.
     """
-    centroid_ref = np.mean(pts_ref, axis=0)
+    if weights is None:
+        weights = np.ones(len(pts_mov), dtype=pts_mov.dtype)
+    weights = weights / np.sum(weights)
+
+    centroid_ref = np.dot(weights, pts_ref)
     centered_ref = pts_ref - centroid_ref
 
-    centroid_mov = np.mean(pts_mov, axis=0)
+    centroid_mov = np.dot(weights, pts_mov)
     centered_mov = pts_mov - centroid_mov
 
     # estimate rotation
-    cov = np.dot(centered_mov.T, centered_ref)
+    cov = np.dot(centered_mov.T * weights, centered_ref)
     u, s, vt = np.linalg.svd(cov)
     r_mtx = np.dot(vt.T, u.T)
 
@@ -347,13 +353,13 @@ def estimate_rigid(pts_mov, pts_ref, estimate_scale=True):
         return r_mtx, t_vec
 
     # Scale-Adaptive ICP
-    nb_pts = len(pts_mov_r)
+    nb_pts = np.sum(weights)
     c = centroid_mov_r * nb_pts
     d = centroid_ref * nb_pts
 
     # estimate scale and translation
-    pp_sum = np.sum(np.square(pts_mov_r))
-    pq_sum = np.sum(pts_mov_r * pts_ref)
+    pp_sum = np.sum(weights * np.sum(pts_mov_r * pts_mov_r, axis=1))
+    pq_sum = np.sum(weights * np.sum(pts_mov_r * pts_ref, axis=1))
     arr = np.array(((pp_sum, c[0], c[1], c[2]),
                     (c[0], nb_pts, 0, 0),
                     (c[1], 0, nb_pts, 0),
