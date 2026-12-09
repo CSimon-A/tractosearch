@@ -12,7 +12,7 @@ from tractosearch.binning import simplify
 def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity", metric="l21", both_dir=True,
              simplify_slines=True, simplify_bin=4.0, simplify_threshold=None, no_simplify_last=False,
              max_iter_per_mpts=200, max_non_descending_iter=5, non_descending_eps=1e-6,
-             nb_cpu=4, search_dtype=np.float32):
+             nb_cpu=4, search_dtype=np.float32, pairing="both", trim=0.0):
     """
     Register two streamlines group, often referred as tractogram),
     using an Iterative Closest Point approach
@@ -49,6 +49,16 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
     search_dtype : Numpy float data type
         Numpy data type (np.float32 or np.float64),
         for the internal tree representation and search precision
+    pairing : str
+        Which nearest-neighbor pairs the rigid / similarity fit uses
+        "both": each moving streamline with its nearest reference streamline, and each reference
+                streamline with its nearest moving streamline; every pair counts the same (default)
+        "balanced": the same two lists, each list counts for half, whatever its size
+        "ref_to_mov": only each reference streamline with its nearest moving streamline
+                (moving streamlines that match nothing in the reference are ignored)
+        "mov_to_ref": only each moving streamline with its nearest reference streamline
+    trim : float
+        Fraction of the farthest pairs of each list left out of the fit, at each iteration (0: none)
 
     Returns
     -------
@@ -67,6 +77,10 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
     """
     # Initialize
     dim = 3
+    if pairing not in ("both", "balanced", "ref_to_mov", "mov_to_ref"):
+        raise ValueError(f"Unknown pairing: {pairing}")
+    if not 0.0 <= trim < 1.0:
+        raise ValueError(f"trim must be in [0, 1): {trim}")
     non_descending_eps = search_dtype(non_descending_eps)
 
     # Transform type to number of parameters (int)
@@ -115,14 +129,9 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
         del slines_m_full, slines_r_full
 
     # init transformation
-    min_err = np.finfo(search_dtype).max  # infinity : max float val
     best_r_mtx = np.eye(dim, dtype=search_dtype)
     best_t_vec = np.zeros(dim, dtype=search_dtype)
     compute_scale_svd = False
-
-    # init tree
-    knn_res = None
-    knn_res2 = None
 
     # Compute ICP with a least squares approach (rigid - similarity transform part)
     for c_mpts in list_mpts:
@@ -150,11 +159,8 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
         prev_r_mtx = np.copy(best_r_mtx)
         prev_t_vec = np.copy(best_t_vec)
 
-        # Compute previous transform error with new mean-points
-        if knn_res is not None:
-            dists = lpqtree.lpqpydist.l21(mpts_ref_both[knn_res] - mpts_mov_temp)
-            dists2 = lpqtree.lpqpydist.l21(mpts_mov_both[knn_res2] - mpts_ref)
-            min_err = (np.mean(dists) + np.mean(dists2)) / c_mpts
+        # Errors with another number of mean-points are not comparable: start over
+        min_err = np.finfo(search_dtype).max
 
         nb_non_descending_iter = 0
         for i in range(max_iter_per_mpts):
@@ -173,7 +179,15 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
             knn_res2 = np.squeeze(knn_res2)
             mov_match = mpts_mov_both[knn_res2]
 
-            current_err = (np.mean(dists) + np.mean(dists2)) / c_mpts
+            # Weight of each pair (0: left out of the fit and the error): pairing, trim, balanced
+            w1 = (dists <= np.quantile(dists, 1.0 - trim)).astype(search_dtype) * (pairing != "ref_to_mov")
+            w2 = (dists2 <= np.quantile(dists2, 1.0 - trim)).astype(search_dtype) * (pairing != "mov_to_ref")
+            if pairing == "balanced":
+                w1, w2 = w1 / np.sum(w1), w2 / np.sum(w2)
+
+            err1 = np.average(dists, weights=w1) if np.any(w1) else 0.0
+            err2 = np.average(dists2, weights=w2) if np.any(w2) else 0.0
+            current_err = (err1 + err2) / c_mpts
 
             if current_err < min_err:
                 # New best results
@@ -194,7 +208,8 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
             next_r_mtx, next_t_vec = estimate_rigid(
                 np.concatenate([mpts_mov.reshape((-1, 3)), mov_match.reshape((-1, 3))]),
                 np.concatenate([ref_match.reshape((-1, 3)), mpts_ref.reshape((-1, 3))]),
-                estimate_scale=compute_scale_svd)
+                estimate_scale=compute_scale_svd,
+                weights=np.concatenate([np.repeat(w1, c_mpts), np.repeat(w2, c_mpts)]))
 
             mpts_mov_temp = apply_transform(mpts_mov, next_r_mtx, next_t_vec)
             prev_r_mtx = next_r_mtx
