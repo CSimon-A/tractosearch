@@ -185,9 +185,14 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
             if pairing == "balanced":
                 w1, w2 = w1 / np.sum(w1), w2 / np.sum(w2)
 
-            err1 = np.average(dists, weights=w1) if np.any(w1) else 0.0
-            err2 = np.average(dists2, weights=w2) if np.any(w2) else 0.0
-            current_err = (err1 + err2) / c_mpts
+            # Error = what the fit minimizes: weighted mean MDF
+            current_err = (np.sum(w1 * dists) + np.sum(w2 * dists2)) / (np.sum(w1) + np.sum(w2)) / c_mpts
+
+            # The fit minimizes the weighted MDF (L21): point weight = pair weight / point distance
+            gaps1 = np.linalg.norm(mpts_mov_temp - ref_match, axis=-1)
+            gaps2 = np.linalg.norm(apply_transform(mov_match, prev_r_mtx, prev_t_vec) - mpts_ref, axis=-1)
+            pt_w1 = np.reshape(w1, (-1, 1)) / np.maximum(gaps1, 1e-3)
+            pt_w2 = np.reshape(w2, (-1, 1)) / np.maximum(gaps2, 1e-3)
 
             if current_err < min_err:
                 # New best results
@@ -209,7 +214,7 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
                 np.concatenate([mpts_mov.reshape((-1, 3)), mov_match.reshape((-1, 3))]),
                 np.concatenate([ref_match.reshape((-1, 3)), mpts_ref.reshape((-1, 3))]),
                 estimate_scale=compute_scale_svd,
-                weights=np.concatenate([np.repeat(w1, c_mpts), np.repeat(w2, c_mpts)]))
+                weights=np.concatenate([pt_w1.ravel(), pt_w2.ravel()]))
 
             mpts_mov_temp = apply_transform(mpts_mov, next_r_mtx, next_t_vec)
             prev_r_mtx = next_r_mtx
