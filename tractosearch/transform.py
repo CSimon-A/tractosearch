@@ -14,8 +14,8 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
              max_iter_per_mpts=200, max_non_descending_iter=5, non_descending_eps=1e-6,
              nb_cpu=4, search_dtype=np.float32, pairing="both", trim=0.0):
     """
-    Register two streamlines group, often referred as tractogram),
-    using an Iterative Closest Point approach
+    Register two groups of streamlines (often referred to as tractograms),
+    using an Iterative Closest Point (ICP) approach
     adapted for streamlines with mean-points representations.
 
     Parameters
@@ -24,7 +24,6 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
         Streamlines with resampled array representation
     slines_ref : list of numpy array (nb_slines_ref x nb_pts x d)
         Reference streamlines with resampled array representation
-        if None is given, it assume the search is run on "slines" itself
     list_mpts : list of integer
         Resample each streamline with this number of points, at multiple stage,
         must be divider of the maximum value, (2, 4, 8, 16 ...)
@@ -38,12 +37,26 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
     metric : str
         Metric / Distance given in the "Lpq" string form
         (L1: manhattan, L2: euclidean, L21 + both_dir: MDF)
+        used to find the nearest streamlines and for the error; the fit and the affine stage
+        always use point distances (MDF), so "l21" is the consistent choice
     both_dir : bool
         Compute distance in both normal and reversed order,
-        reverse neighbors are returned with negative distance values
+        each streamline is also compared reversed
         (when streamline orientation is not relevant, such that A-B-C = C-B-A)
+    simplify_slines : bool
+        Before the ICP, replace each group of similar streamlines by one (median) streamline (speed)
+    simplify_bin : float
+        Grid size (mm) used to group the streamlines for simplify_slines
+    simplify_threshold : int, optional
+        Remove the simplified streamlines that represent fewer than this number of streamlines
+    no_simplify_last : bool
+        Run the affine stage ("anisotropic", "affine") on all the streamlines, not the simplified ones
     max_iter_per_mpts : integer
         Maximum number of iteration at each stage (mpts resolution)
+    max_non_descending_iter : integer
+        A stage stops after this number of iterations in a row without improvement
+    non_descending_eps : float
+        Smallest decrease of the error that counts as an improvement
     nb_cpu : integer
         Number of processor cores (multithreading)
     search_dtype : Numpy float data type
@@ -214,7 +227,8 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
                 np.concatenate([mpts_mov.reshape((-1, 3)), mov_match.reshape((-1, 3))]),
                 np.concatenate([ref_match.reshape((-1, 3)), mpts_ref.reshape((-1, 3))]),
                 estimate_scale=compute_scale_svd,
-                weights=np.concatenate([pt_w1.ravel(), pt_w2.ravel()]))
+                weights=np.concatenate([pt_w1.ravel(), pt_w2.ravel()]),
+                estimate_rotation=transform_type > 3)
 
             mpts_mov_temp = apply_transform(mpts_mov, next_r_mtx, next_t_vec)
             prev_r_mtx = next_r_mtx
@@ -234,9 +248,9 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
     mtx[:3, 3] = best_t_vec
 
     opt_options = {'maxiter': 400}
-    dg_freedom = 12
+    dg_freedom = transform_type
 
-    var = decompose_matrix44(mtx, dg_freedom).astype(search_dtype)
+    var = decompose_matrix44(mtx, size=dg_freedom).astype(search_dtype)
     best_mtx = np.copy(mtx).astype(search_dtype)
     min_err = np.finfo(search_dtype).max  # infinity - max float val
 
@@ -309,7 +323,7 @@ def apply_transform(pts, trfo_mtx=np.eye(3), translation=np.zeros(3)):
     return np.dot(pts, trfo_mtx.T) + translation
 
 
-def estimate_rigid(pts_mov, pts_ref, estimate_scale=True, weights=None):
+def estimate_rigid(pts_mov, pts_ref, estimate_scale=True, weights=None, estimate_rotation=True):
     """
     Estimate a similarity transformation with a least squares approach,
     Rigid (rotation and translation), if estimate_scale is False
@@ -325,6 +339,8 @@ def estimate_rigid(pts_mov, pts_ref, estimate_scale=True, weights=None):
         Estimate the scaling in the transform, using a second least squares
     weights : numpy array (nb_pts), optional
         Weight of each pair of points in the least squares (None: all pairs count the same)
+    estimate_rotation : bool
+        Estimate the rotation (False: translation only, the scaling is not estimated either)
 
     Returns
     -------
@@ -351,6 +367,10 @@ def estimate_rigid(pts_mov, pts_ref, estimate_scale=True, weights=None):
 
     centroid_mov = np.dot(weights, pts_mov)
     centered_mov = pts_mov - centroid_mov
+
+    if not estimate_rotation:
+        # translation only: move the moving centroid onto the reference centroid
+        return np.eye(pts_mov.shape[-1], dtype=pts_mov.dtype), centroid_ref - centroid_mov
 
     # estimate rotation
     cov = np.dot(centered_mov.T * weights, centered_ref)
