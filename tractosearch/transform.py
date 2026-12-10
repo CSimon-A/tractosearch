@@ -71,7 +71,7 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
                 (moving streamlines that match nothing in the reference are ignored)
         "mov_to_ref": only each moving streamline with its nearest reference streamline
     trim : float
-        Fraction of the farthest pairs of each list left out of the fit, at each iteration (0: none)
+        Fraction of the farthest pairs left out of the fit, both lists pooled, at each iteration (0: none)
 
     Returns
     -------
@@ -193,10 +193,16 @@ def register(slines, slines_ref, list_mpts=(2, 4, 8), transform_type="similarity
             mov_match = mpts_mov_both[knn_res2]
 
             # Weight of each pair (0: left out of the fit and the error): pairing, trim, balanced
-            w1 = (dists <= np.quantile(dists, 1.0 - trim)).astype(search_dtype) * (pairing != "ref_to_mov")
-            w2 = (dists2 <= np.quantile(dists2, 1.0 - trim)).astype(search_dtype) * (pairing != "mov_to_ref")
-            if pairing == "balanced":
-                w1, w2 = w1 / np.sum(w1), w2 / np.sum(w2)
+            pooled = []  # distances of every pair in use (both lists pooled)
+            if pairing != "ref_to_mov":
+                pooled.append(np.ravel(dists))
+            if pairing != "mov_to_ref":
+                pooled.append(np.ravel(dists2))
+            cut = np.quantile(np.concatenate(pooled), 1.0 - trim)  # one cut for all pairs
+            w1 = (dists <= cut).astype(search_dtype) * (pairing != "ref_to_mov")
+            w2 = (dists2 <= cut).astype(search_dtype) * (pairing != "mov_to_ref")
+            if pairing == "balanced":  # max(..., 1): a list trimmed away entirely stays at 0
+                w1, w2 = w1 / max(np.sum(w1), 1), w2 / max(np.sum(w2), 1)
 
             # Error = what the fit minimizes: weighted mean MDF
             current_err = (np.sum(w1 * dists) + np.sum(w2 * dists2)) / (np.sum(w1) + np.sum(w2)) / c_mpts
